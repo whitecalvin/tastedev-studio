@@ -430,7 +430,18 @@ pub fn trusted_url(url: &str, tag: &str, allow_local: bool) -> bool {
     if is_local(url) {
         return allow_local;
     }
-    url.starts_with(&format!("{DOWNLOAD_BASE}{tag}/"))
+    // 태그 · 파일 이름에 경로 조각이 끼면 앞머리 검사를 지나도 다른 저장소를 가리킬 수 있다
+    // (예: 태그 "files-v9.9.9+/../../../evil" — 판 번호는 `+` 뒤를 버리고 읽힌다). 둘 다 평범한 이름만 받는다.
+    let plain_tag = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    plain_tag
+        && url
+            .strip_prefix(&format!("{DOWNLOAD_BASE}{tag}/"))
+            .is_some_and(|name| {
+                !name.is_empty() && name != ".." && !name.contains(['/', '\\', '%', '?', '#'])
+            })
 }
 
 // ───────────────────────────── 설치 방식 ─────────────────────────────
@@ -1076,6 +1087,15 @@ pub fn take_result(work_dir: &Path) -> Option<InstallResult> {
 /// 작업 폴더를 치운다(받아 둔 설치 파일 · 스크립트 · 받다 만 파일). 결과 파일과 업데이트 기록([`LOG_FILE`],
 /// [`MAX_LOG_BYTES`] 이하일 때)은 남긴다.
 pub fn clean_work_dir(work_dir: &Path) {
+    clean_work_dir_older_than(work_dir, std::time::Duration::ZERO);
+}
+
+/// 설치 결과가 없을 때 켜며 치우는 기준: 이보다 오래 손대지 않은 것만(다른 실행이 받는 중인 파일은 최근에 쓰였다).
+pub(crate) const STALE_DOWNLOAD_AGE: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+/// [`clean_work_dir`] 와 같되 마지막으로 고친 지 `min_age` 가 지난 것만 지운다.
+pub(crate) fn clean_work_dir_older_than(work_dir: &Path, min_age: std::time::Duration) {
     // The newly restarted app may collect the installation result while the
     // independent progress window is still showing restart confirmation.
     let progress_active = match fs::OpenOptions::new()
@@ -1107,6 +1127,15 @@ pub fn clean_work_dir(work_dir: &Path) {
             || e.file_name().to_string_lossy().ends_with(".viewer-log.txt"))
             && e.metadata().is_ok_and(|m| m.len() <= MAX_LOG_BYTES)
         {
+            continue;
+        }
+        let recent = !min_age.is_zero()
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|age| age < min_age);
+        if recent {
             continue;
         }
         let p = e.path();

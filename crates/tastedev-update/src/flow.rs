@@ -211,6 +211,8 @@ pub enum Recheck {
         version: crate::Version,
         error: UpdateError,
     },
+    /// 기억한 판이 목록에서 사라졌거나(관리자가 거둠) 더 낮은 판으로 되돌려져 설치하지 않았다.
+    Withdrawn(crate::Version),
 }
 
 /// 진행 중인 확인을 누가 시작했는지.
@@ -485,7 +487,8 @@ impl Flow {
         self.prepared.as_ref().is_some_and(|(prepared, _)| {
             self.found
                 .as_ref()
-                .is_none_or(|found| found.version <= prepared.version)
+                // 찾은 판이 더 새것이면 그것을, 더 낮으면(받아 둔 판을 거둠) 받아 둔 것을 제안하지 않는다.
+                .is_none_or(|found| found.version == prepared.version)
         })
     }
 
@@ -615,6 +618,8 @@ impl Flow {
                     }
                     Ok(None) => {
                         self.found = None;
+                        // 받아 둔 판도 목록에서 사라졌다(거둔 판) — 다시 제안하지 않는다.
+                        self.prepared = None;
                         self.error = None;
                     }
                     Err(error) => self.error = Some(error.clone()),
@@ -812,6 +817,24 @@ impl Flow {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        // 더 새 판이 없다는 답(빈 목록 · 더 낮은 판)은 기억한 판을 거뒀다는 뜻이다 — 거둔 판을 설치하지 않는다.
+        let withdrawn = match result {
+            Ok(None) => Some(None),
+            Ok(Some(latest)) if latest.version < remembered.version => Some(Some(latest.clone())),
+            _ => None,
+        };
+        if let Some(lower) = withdrawn {
+            session.log(&format!(
+                "recheck before install: {} was withdrawn, not installing",
+                remembered.version
+            ));
+            self.found = lower;
+            self.prepared = None;
+            self.error = None;
+            self.recheck = Some(Recheck::Withdrawn(remembered.version));
+            self.stage = Stage::Idle;
+            return;
+        }
         let (target, recheck) = match result {
             Ok(Some(latest))
                 if latest.version > remembered.version && session.can_install(latest) =>
@@ -841,6 +864,7 @@ impl Flow {
                     "recheck before install failed, installing remembered {version}: {error}"
                 ));
             }
+            Recheck::Withdrawn(_) => {}
         }
         self.found = Some(target.clone());
         self.error = None;

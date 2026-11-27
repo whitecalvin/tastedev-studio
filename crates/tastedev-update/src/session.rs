@@ -623,6 +623,10 @@ impl Session {
         let result = take_result(&self.work_dir);
         if result.is_some() {
             clean_work_dir(&self.work_dir);
+        } else {
+            // Linux(deb · rpm · AppImage)는 결과 파일을 쓰지 않아 받은 설치 파일(수십~수백 MB)이 판마다 쌓인다.
+            // 다른 실행이 받는 중일 수 있으니 하루 넘게 손대지 않은 것만 치운다.
+            crate::clean_work_dir_older_than(&self.work_dir, crate::STALE_DOWNLOAD_AGE);
         }
         result
     }

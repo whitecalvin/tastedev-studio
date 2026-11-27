@@ -560,6 +560,30 @@ fn local_urls_and_trust() {
         "목록이 원격이면 로컬 파일을 믿지 않는다"
     );
     assert!(trusted_url("file:///C:/x.msi", "files-v0.2.0", true));
+    // 판 번호는 `+` 뒤를 버리고 읽혀, 태그 꼬리에 경로를 끼우면 앞머리 검사만으로는 다른 저장소로 샌다.
+    let tag = "files-v9.9.9+/../../../../evil/x/releases/download/a";
+    let escaped = format!("{DOWNLOAD_BASE}{tag}/tastefiles_9.9.9_windows_x64.zip");
+    assert!(
+        !trusted_url(&escaped, tag, false),
+        "경로가 낀 태그는 믿지 않는다"
+    );
+    for name in [
+        "../x.msi",
+        "a/x.msi",
+        "x%2F..%2Fy.msi",
+        "x.msi?y",
+        "x.msi#y",
+        "..",
+    ] {
+        assert!(
+            !trusted_url(
+                &format!("{DOWNLOAD_BASE}files-v0.2.0/{name}"),
+                "files-v0.2.0",
+                false
+            ),
+            "파일 이름 하나만 믿는다: {name}"
+        );
+    }
 }
 
 #[test]
@@ -2434,6 +2458,45 @@ fn install_rechecks_and_takes_a_newer_release() {
     );
 }
 
+/// 설치 직전 확인에서 기억한 0.2.4 가 사라졌거나(빈 목록) 0.2.3 으로 되돌려졌으면 받지도 설치하지도 않는다.
+#[test]
+fn install_stops_when_the_remembered_release_was_withdrawn() {
+    for lower in [None, Some("0.2.3")] {
+        let fx = fixture("0.2.4", &WIN, None);
+        let h = harness(
+            &fx,
+            InstallKind::Msi,
+            "C:/Program Files/TASTEFILES/tastefiles.exe",
+            &[],
+        );
+        let (mut flow, runner, _net, work) = flow_with(h);
+        pump(&mut flow, |f| matches!(f.stage(), Stage::Ask(_)));
+        let replaced = lower.map(|v| fixture(v, &WIN, None));
+        match &replaced {
+            Some(n) => std::fs::copy(&n.list, &fx.list).map(|_| ()).unwrap(),
+            None => std::fs::write(&fx.list, "[]").unwrap(),
+        }
+        flow.install(&noop());
+        pump(&mut flow, |f| f.recheck().is_some());
+        assert_eq!(
+            flow.recheck(),
+            Some(&Recheck::Withdrawn(Version::new(0, 2, 4))),
+            "{lower:?}"
+        );
+        assert!(matches!(flow.stage(), Stage::Idle), "묻는 창을 닫는다");
+        assert_eq!(
+            flow.available().map(|r| r.version),
+            lower.map(|v| Version::parse(v).unwrap()),
+            "카드는 남은 판(없으면 없음)"
+        );
+        assert!(runner.lines().is_empty(), "설치하지 않는다");
+        assert!(!work.0.join(WIN[1]).exists(), "받지도 않는다");
+        let log = std::fs::read_to_string(work.0.join(LOG_FILE)).unwrap();
+        assert!(log.contains("0.2.4 was withdrawn"), "{log}");
+        drop(replaced);
+    }
+}
+
 /// 설치 직전 확인이 실패하면 기억한 0.2.4 로 진행하고 그 사실을 기록한다.
 #[test]
 fn install_goes_on_with_the_remembered_release_when_the_recheck_fails() {
@@ -2476,6 +2539,29 @@ fn later_during_the_recheck_downloads_nothing() {
     assert!(!flow.showing());
     assert!(runner.lines().is_empty());
     assert!(!work.0.join(WIN[1]).exists(), "받지 않았다");
+}
+
+/// 결과 파일이 없으면(Linux 는 쓰지 않는다) 하루 넘게 손대지 않은 받은 파일만 치운다 — 다른 실행이 받는 중인
+/// 최근 파일 · 기록은 남긴다. 예전에는 결과 파일이 있을 때만 치워 Linux 에서 설치 파일이 판마다 쌓였다.
+#[test]
+fn stale_downloads_are_cleaned_without_a_result_but_fresh_ones_stay() {
+    let t = Temp::new("stale");
+    let old = t.0.join("tastedev-files-0.2.0-linux-x86_64.deb");
+    let fresh = t.0.join("tastedev-files-0.2.1-linux-x86_64.deb.partial");
+    std::fs::write(&old, "old").unwrap();
+    std::fs::write(&fresh, "fresh").unwrap();
+    std::fs::write(t.0.join(LOG_FILE), "x\n").unwrap();
+    let two_days = Duration::from_secs(2 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - two_days)
+        .unwrap();
+    crate::clean_work_dir_older_than(&t.0, crate::STALE_DOWNLOAD_AGE);
+    assert!(!old.exists(), "오래된 설치 파일은 치운다");
+    assert!(fresh.exists(), "받는 중일 수 있는 최근 파일은 남긴다");
+    assert!(t.0.join(LOG_FILE).exists(), "기록은 남긴다");
 }
 
 /// 결과 파일의 `pending`(스크립트가 돌지 못함) · `started`(도중에 멈춤)도 실패로 읽고, "앱이 끝나지 않음" 을 가린다.
